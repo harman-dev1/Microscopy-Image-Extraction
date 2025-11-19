@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="ASCII"?>
+<cameraframe:frameProperties xmlns:base="http://www.olympus.co.jp/hpf/model/base" xmlns:cameraframe="http://www.olympus.co.jp/hpf/model/cameraframe" xmlns:commonframe="http://www.olympus.co.jp/hpf/model/commonframe">
+  <commonframe:imageDefinition>
+    <base:colorType>RGB</base:colorType>
+    <base:width>1024</base:width>
+    <base:height>1024</base:height>
+    <base:depth>1</base:depth>
+    <base:bitCounts>8</base:bitCounts>
+  </commonframe:imageDefinition>
+</cameraframe:frameProperties>

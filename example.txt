@@ -1,0 +1,913 @@
+import zipfile
+import os
+import struct
+import numpy as np
+import xml.etree.ElementTree as ET
+from PIL import Image
+
+def decode_image_chunk(chunk_data, width, height, depth):
+    dtype = np.uint8 if depth == 1 else np.uint16
+    expected_size = width * height * (1 if depth == 1 else 2)
+    if len(chunk_data) < expected_size:
+        raise ValueError(f"Chunk too small: got {len(chunk_data)} expected {expected_size}")
+    
+    arr = np.frombuffer(chunk_data[:expected_size], dtype=dtype)
+    arr = arr.reshape((height, width))
+    return arr
+
+def extract_oir_files(poir_path, extract_dir="./temp_poir"):
+    os.makedirs(extract_dir, exist_ok=True)
+    with zipfile.ZipFile(poir_path, 'r') as zip_ref:
+        zip_ref.extractall(extract_dir)
+    return [os.path.join(extract_dir, f) for f in os.listdir(extract_dir) if f.endswith('.oir')]
+
+def extract_xml_from_chunk(chunk_data):
+    start_tag_utf8 = b'<?xml version="1.0" encoding="UTF-8"?>'
+    start_tag_ascii = b'<?xml version="1.0" encoding="ASCII"?>'
+
+    start = chunk_data.find(start_tag_utf8)
+    if start == -1:
+        start = chunk_data.find(start_tag_ascii)
+    if start == -1:
+        raise ValueError("XML start not found in chunk")
+
+    xml_bytes = chunk_data[start:]
+    end = xml_bytes.rfind(b'>') + 1
+    return xml_bytes[:end]
+
+def parse_xml_metadata(xml_bytes):
+    text = xml_bytes.decode(errors="ignore")
+    root = ET.fromstring(text)
+    
+    width = height = depth = None
+    uuid_to_type = {}
+    valid_types = {'INTENSITY': 'I', 'HEIGHT': 'H', 'RED': 'R', 'GREEN': 'G', 'BLUE': 'B'}
+
+    imgtype = uuid = None
+    for elem in root.iter():
+        tag = elem.tag.lower()
+        if 'width' in tag and elem.text:
+            try: width = int(elem.text)
+            except: pass
+        elif 'height' in tag and elem.text:
+            try: height = int(elem.text)
+            except: pass
+        elif 'depth' in tag and elem.text:
+            try: depth = int(elem.text)
+            except: pass
+        elif tag.endswith("imagetype") and elem.text:
+            imgtype = elem.text.strip().upper()
+        elif tag.endswith("uuid") and elem.text:
+            uuid = elem.text.strip()
+            if imgtype and uuid and imgtype in valid_types:
+                uuid_to_type[uuid] = valid_types[imgtype]
+                print(f"🔍 Found in XML: UUID = {uuid}, Type = {imgtype}")
+                
+
+    return width, height, depth, uuid_to_type
+
+def read_oir_file(oir_path):
+    with open(oir_path, 'rb') as f:
+        data = f.read()
+
+    if not data.startswith(b'OLYMPUSRAWFORMAT'):
+        raise ValueError("Not a valid OIR file")
+
+    p = 96
+    chunks = []
+    while p + 8 < len(data):
+        chunk_size, chunk_type = struct.unpack('<II', data[p:p+8])
+        p += 8
+        chunk_data = data[p:p + chunk_size]
+        chunks.append((chunk_type, chunk_data))
+        p += chunk_size
+
+    return chunks
+
+if __name__ == "__main__":
+    poir_path = "example.zip"  # replace with your actual .poir file
+    oir_files = extract_oir_files(poir_path)
+
+    image_map = {}  # Will hold I, H, R, G, B
+    for oir_file in oir_files:
+        print(f"\n📂 Reading: {oir_file}")
+        chunks = read_oir_file(oir_file)
+        width = height = depth = None
+        uuid_to_type = {}
+        meta_set = False
+
+        # Extract metadata
+        for chunk_type, chunk_data in chunks:
+            # Instead of: if chunk_type == 1 and not meta_set:
+                if chunk_type == 1:
+                    try:
+                        xml_clean = extract_xml_from_chunk(chunk_data)
+                        w, h, d, uuids = parse_xml_metadata(xml_clean)
+                        if not (width and height and depth):
+                            width, height, depth = w, h, d
+                        uuid_to_type.update(uuids)
+                    except Exception as e:
+                        print(f"❌ Failed to parse metadata XML: {e}")
+
+
+        # Extract images and match UUIDs
+        for i, (chunk_type, chunk_data) in enumerate(chunks):
+            if chunk_type != 4 or not meta_set:
+                continue
+
+            try:
+                offset = 16
+                uuid_size = struct.unpack('<I', chunk_data[offset:offset+4])[0]
+                uuid = chunk_data[offset+4:offset+4+uuid_size].decode(errors="ignore").strip()
+                print(f"🔑 Chunk {i}: UUID = {uuid}")
+                if uuid in uuid_to_type:
+                    label = uuid_to_type[uuid]
+                    img = decode_image_chunk(chunk_data, width, height, depth)
+                    image_map[label] = img
+                    print(f"✅ Matched image {label} with shape {img.shape}")
+            except Exception as e:
+                print(f"❌ Failed to extract image chunk {i}: {e}")
+
+    # Fallback if no match (optional)
+    if not image_map:
+        print("⚠️ No UUID matches found — using fallback chunk order")
+        fallback_labels = ['R', 'G', 'B', 'H', 'I']
+        img_index = 0
+        for chunk_type, chunk_data in chunks:
+            if chunk_type == 4 and img_index < 5:
+                try:
+                    img = decode_image_chunk(chunk_data, width, height, depth)
+                    label = fallback_labels[img_index]
+                    image_map[label] = img
+                    img_index += 1
+                except: continue
+
+    # Save final images
+    for label in ['I', 'H', 'R', 'G', 'B']:
+        if label in image_map:
+            Image.fromarray(image_map[label]).save(f"{label}.png")
+            print(f"💾 Saved: {label}.png")
+        else:
+            print(f"❌ Missing image: {label}")
+
+
+
+
+
+-------------------
+
+import zipfile
+import struct
+import numpy as np
+import os
+import math
+import sys
+from xml.etree import ElementTree as ET
+from PIL import Image
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 1: Helper to read little-endian uint32 from a byte buffer
+# ────────────────────────────────────────────────────────────────────────────────
+def _read_uint32_le(data: bytes, offset: int):
+    """Read a 32-bit little-endian unsigned int from data at offset."""
+    val = struct.unpack_from('<I', data, offset)[0]
+    return val, offset + 4
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 2: Extract “type 3” chunks (image buffers) and also collect any XML chunks
+# ────────────────────────────────────────────────────────────────────────────────
+def _extract_chunks_from_oir(data_bytes: bytes):
+    """
+    Given raw bytes of one .oir file, return:
+      xml_strings   = list of XML text blocks (from chunk_type 1 or 2),
+      image_chunks  = list of dicts { 'uuid': <string>, 'data': <bytes> } for chunk_type 3.
+    """
+    if not data_bytes.startswith(b'OLYMPUSRAWFORMAT'):
+        raise ValueError("Not a valid OIR file (missing OLYMPUSRAWFORMAT header).")
+
+    offset = 96
+    total_len = len(data_bytes)
+    xml_strings = []
+    image_chunks = []
+
+    while offset + 8 <= total_len:
+        try:
+            chunk_size, offset = _read_uint32_le(data_bytes, offset)
+            chunk_type, offset = _read_uint32_le(data_bytes, offset)
+        except struct.error:
+            break
+
+        if chunk_type in (1, 2):
+            # This is often XML metadata. Decode the next chunk_size bytes.
+            raw = data_bytes[offset : offset + chunk_size]
+            try:
+                txt = raw.decode('utf-8', errors='ignore')
+                if txt.strip().startswith('<?xml'):
+                    xml_strings.append(txt)
+            except Exception:
+                pass
+            offset += chunk_size
+
+        elif chunk_type == 3:
+            # Image chunk: skip 8 bytes of unknown header
+            offset += 8
+            uuid_size, offset = _read_uint32_le(data_bytes, offset)
+            uuid_bytes = data_bytes[offset : offset + uuid_size]
+            try:
+                uuid_str = uuid_bytes.decode('utf-8', errors='ignore')
+            except:
+                uuid_str = ""
+            offset += uuid_size
+
+            image_size, offset = _read_uint32_le(data_bytes, offset)
+            offset += 4  # skip 4 reserved bytes
+            raw_pixels = data_bytes[offset : offset + image_size]
+            offset += image_size
+
+            image_chunks.append({'uuid': uuid_str, 'data': raw_pixels})
+        else:
+            # Skip any other chunk_type
+            offset += chunk_size
+
+    return xml_strings, image_chunks
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 3: Parse collected XML(s) to extract:
+#    SizeX, SizeY  and  [ (Channel, UUID), ... ]
+# ────────────────────────────────────────────────────────────────────────────────
+def _parse_metadata_xml(xml_strings):
+    """
+    Given a list of XML text blocks, find the first valid <DataSet> element.
+    Return (width, height, [ (channel_name, uuid_str), ... ]).
+    """
+    for xml_text in xml_strings:
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            continue
+
+        ds = root if root.tag.lower() == "dataset" else root.find(".//DataSet")
+        if ds is None:
+            continue
+
+        width = int(ds.attrib.get('SizeX', 0))
+        height = int(ds.attrib.get('SizeY', 0))
+        if width <= 0 or height <= 0:
+            continue
+
+        images = []
+        for img_el in ds.findall(".//Image"):
+            channel_name = img_el.attrib.get('Channel', '').strip()
+            uuid_str     = img_el.attrib.get('UUID', '').strip()
+            if channel_name and uuid_str:
+                images.append((channel_name, uuid_str))
+
+        if images:
+            return width, height, images
+
+    raise ValueError("Could not find a valid <DataSet> with image entries in XML.")
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 4: Convert a raw byte buffer into a 2D uint8 array using (width × height).
+#          If length == width*height → uint8; if length == 2×width*height → uint16→uint8.
+# ────────────────────────────────────────────────────────────────────────────────
+def _convert_raw_to_array(raw_data: bytes, width: int, height: int):
+    exp8  = width * height
+    exp16 = width * height * 2
+    length = len(raw_data)
+
+    if length == exp8:
+        arr = np.frombuffer(raw_data, dtype=np.uint8).reshape((height, width))
+        return arr
+    elif length == exp16:
+        arr16 = np.frombuffer(raw_data, dtype=np.uint16).reshape((height, width))
+        arr8  = (arr16 // 256).astype(np.uint8)
+        return arr8
+    else:
+        raise ValueError(f"Raw data is {length} bytes, expected {exp8} or {exp16}.")
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 5: Pseudo-color a single-channel 2D uint8 array into an RGB PIL Image.
+# ────────────────────────────────────────────────────────────────────────────────
+def colorize_channel(channel_array, color):
+    """Apply pseudo-color to a grayscale 2D array, producing an RGB PIL image."""
+    blank = np.zeros_like(channel_array, dtype=np.uint8)
+    if color == 'R':
+        arr = np.stack([channel_array, blank, blank], axis=-1)
+    elif color == 'G':
+        arr = np.stack([blank, channel_array, blank], axis=-1)
+    elif color == 'B':
+        arr = np.stack([blank, blank, channel_array], axis=-1)
+    else:
+        raise ValueError("Color must be 'R', 'G', or 'B'.")
+    return Image.fromarray(arr, mode='RGB')
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 6: If XML is missing or fails, fallback to chunk‐ordering heuristics:
+#    - In LSM3D .oir: assign first large chunk → Intensity, second → Height
+#    - In COLOR3D .oir: assign first three large chunks → [Red, Green, Blue]
+# ────────────────────────────────────────────────────────────────────────────────
+def _fallback_by_filename(oir_name, image_chunks, width, height):
+    print("fallback")
+    """
+    Given one .oir’s filename and its list of image_chunks (dicts with 'uuid','data'):
+      • Filter only “big” chunks (≥ 1 MB).
+      • If filename contains "LSM3D", expect exactly two big chunks → [I, H].
+      • If filename contains "COLOR3D", expect three → [R, G, B].
+    Returns a dict mapping channel_name → 2D uint8 array.
+    """
+    # Keep only “big” ones (≥ 1MB)
+    big = [c for c in image_chunks if len(c['data']) >= 1024 * 1024]
+    upper = oir_name.upper()
+
+    result = {}
+    if "LSM3D" in upper:
+        if len(big) < 2:
+            raise RuntimeError(f"Not enough large chunks in {oir_name} for LSM3D fallback.")
+        # First = Intensity, second = Height
+        I_arr = _convert_raw_to_array(big[0]['data'], width, height)
+        H_arr = _convert_raw_to_array(big[2]['data'], width, height)
+        result['intensity'] = I_arr
+        result['height']    = H_arr
+
+    elif "COLOR3D" in upper:
+        if len(big) < 3:
+            raise RuntimeError(f"Not enough large chunks in {oir_name} for COLOR3D fallback.")
+        R_arr = _convert_raw_to_array(big[0]['data'], width, height)
+        G_arr = _convert_raw_to_array(big[1]['data'], width, height)
+        B_arr = _convert_raw_to_array(big[2]['data'], width, height)
+        result['red']   = R_arr
+        result['green'] = G_arr
+        result['blue']  = B_arr
+
+    return result
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 7: The unified function: Read_Poir → (I_img, H_img, R_img, G_img, B_img)
+# ────────────────────────────────────────────────────────────────────────────────
+def Read_Poir(poir_path: str):
+    """
+    Open a .poir archive (ZIP with two .oir files). For each .oir:
+      1. Attempt XML‐based parsing (preferred).
+      2. If XML fails, fallback to filename‐based ordering (LSM3D vs. COLOR3D).
+      
+    Returns exactly five PIL Images in order: (Intensity, Height, Red, Green, Blue).
+    """
+
+    if not os.path.isfile(poir_path):
+        raise FileNotFoundError(f"No such file: {poir_path}")
+
+    try:
+        zf = zipfile.ZipFile(poir_path, 'r')
+    except zipfile.BadZipFile:
+        raise ValueError(f"File {poir_path} is not a valid ZIP archive.")
+
+    # Gather .oir names
+    oir_names = [n for n in zf.namelist() if n.lower().endswith('.oir')]
+    if len(oir_names) < 2:
+        zf.close()
+        raise ValueError("Expected at least two .oir files inside the .poir ZIP.")
+
+    # We’ll collect:
+    #   combined_xmls   ← list of all XML strings
+    #   all_image_chunks_per_file ← dict: filename → list of {uuid,data}
+    combined_xmls = []
+    all_image_chunks_per_file = {}
+
+    for oir_name in oir_names:
+        data_bytes = zf.read(oir_name)
+        try:
+            xmls, img_chunks = _extract_chunks_from_oir(data_bytes)
+        except ValueError:
+            # Not a valid OIR; skip it
+            continue
+
+        combined_xmls.extend(xmls)
+        all_image_chunks_per_file[oir_name] = img_chunks
+
+    zf.close()
+
+    # If we found no XML and/or no image chunks, we can still attempt fallback
+    if not combined_xmls:
+        xml_available = False
+    else:
+        xml_available = True
+
+    # ====== Attempt XML-based parsing ======
+    if xml_available:
+        try:
+            width, height, channel_uuid_list = _parse_metadata_xml(combined_xmls)
+            # Build a lookup from uuid → raw bytes (from all files combined)
+            uuid_to_data = {}
+            for chunks in all_image_chunks_per_file.values():
+                for c in chunks:
+                    uuid_to_data[c['uuid']] = c['data']
+
+            arrays = {}
+            for channel_name, uuid_str in channel_uuid_list:
+                raw = uuid_to_data.get(uuid_str)
+                if raw is None:
+                    raise RuntimeError(f"Missing raw chunk for channel '{channel_name}', UUID '{uuid_str}'.")
+                arr2d = _convert_raw_to_array(raw, width, height)
+                arrays[channel_name.lower()] = arr2d
+
+            # Check that all five exist
+            missing = [c for c in ['intensity', 'height', 'red', 'green', 'blue'] if c not in arrays]
+            if missing:
+                raise RuntimeError(f"XML method missing channels: {missing}.")
+
+            # Build final PIL images
+            I_img = Image.fromarray(arrays['intensity'])
+            H_img = Image.fromarray(arrays['height'])
+            R_img = colorize_channel(arrays['red'],   'R')
+            G_img = colorize_channel(arrays['green'], 'G')
+            B_img = colorize_channel(arrays['blue'],  'B')
+            return I_img, H_img, R_img, G_img, B_img
+
+        except Exception:
+            # If ANY error in XML parsing / matching happens, we fall back:
+            pass
+
+    # ====== Fallback path: chunk-ordering by filename ======
+    # We need to discover width & height from any one of the chunks
+    # Pick the first “big” chunk in the first OIR to infer dimensions:
+    sample_chunks = next(iter(all_image_chunks_per_file.values()), [])
+    if not sample_chunks:
+        raise RuntimeError("No image chunks found in any .oir to infer dimensions.")
+
+    # Choose the largest chunk as a proxy to guess dimension
+    ranked = sorted(sample_chunks, key=lambda c: len(c['data']), reverse=True)
+    raw0 = ranked[0]['data']
+    length0 = len(raw0)
+
+    # Try to find a square side:
+    #  If length0 % 2 == 0 and (length0//2) is perfect square → 16-bit
+    #  Else if length0 is perfect square → 8-bit
+    side = 0
+    if length0 % 2 == 0:
+        pc16 = length0 // 2
+        s16 = int(math.isqrt(pc16))
+        if s16 * s16 == pc16:
+            side = s16
+    if side == 0:
+        s8 = int(math.isqrt(length0))
+        if s8 * s8 == length0:
+            side = s8
+
+    if side == 0:
+        raise RuntimeError("Cannot infer a square dimension from chunk size; fallback failed.")
+
+    width = height = side
+
+    # Now loop over each .oir to assign channels
+    arrays = {}
+    for oir_name, chunks in all_image_chunks_per_file.items():
+        try:
+            part = _fallback_by_filename(oir_name, chunks, width, height)
+            arrays.update(part)
+        except Exception:
+            # Skip files that do not match LSM3D or COLOR3D
+            continue
+
+    # After processing both .oir files, we expect all five channels
+    missing = [c for c in ['intensity', 'height', 'red', 'green', 'blue'] if c not in arrays]
+    if missing:
+        raise RuntimeError(f"Fallback method missing channels: {missing}.")
+
+    I_img = Image.fromarray(arrays['intensity'])
+    H_img = Image.fromarray(arrays['height'])
+    R_img = colorize_channel(arrays['red'],   'R')
+    G_img = colorize_channel(arrays['green'], 'G')
+    B_img = colorize_channel(arrays['blue'],  'B')
+    return I_img, H_img, R_img, G_img, B_img
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Example usage: call Read_Poir("example.poir") → five PIL images.
+# ────────────────────────────────────────────────────────────────────────────────
+I, H, R, G, B = Read_Poir("example.zip")
+
+I.show(title="Intensity")
+H.show(title="Height")
+R.show(title="Red (Pseudo-colored)")
+G.show(title="Green (Pseudo-colored)")
+B.show(title="Blue (Pseudo-colored)")
+
+I.save("Intensity.png")
+H.save("Height.png")
+R.save("Red_Channel.png")
+G.save("Green_Channel.png")
+B.save("Blue_Channel.png")
+
+
+
+
+
+-----------------------------------
+
+import zipfile
+import struct
+
+def _read_uint32_le(data: bytes, offset: int):
+    val = struct.unpack_from('<I', data, offset)[0]
+    return val, offset + 4
+
+def _extract_chunks_from_oir(data_bytes: bytes):
+    if not data_bytes.startswith(b'OLYMPUSRAWFORMAT'):
+        return []
+    offset = 96
+    total = len(data_bytes)
+    chunks = []
+    while offset + 8 <= total:
+        try:
+            chunk_size, offset = _read_uint32_le(data_bytes, offset)
+            chunk_type, offset = _read_uint32_le(data_bytes, offset)
+        except struct.error:
+            break
+
+        if chunk_type == 3:
+            offset += 8
+            uuid_size, offset = _read_uint32_le(data_bytes, offset)
+            uuid_bytes = data_bytes[offset : offset + uuid_size]
+            try:
+                uuid_str = uuid_bytes.decode('utf-8', errors='ignore')
+            except:
+                uuid_str = "<decode error>"
+            offset += uuid_size
+
+            image_size, offset = _read_uint32_le(data_bytes, offset)
+            offset += 4
+            offset += image_size
+
+            chunks.append(uuid_str)
+        else:
+            offset += chunk_size
+
+    return chunks
+
+def list_all_uuids_in_poir(poir_path: str):
+    """
+    Open a .poir (ZIP of two .oir files) and print every chunk’s UUID string found inside.
+    """
+    import os
+    if not os.path.isfile(poir_path):
+        print(f">>> File not found: {poir_path}")
+        return
+
+    try:
+        zf = zipfile.ZipFile(poir_path, 'r')
+    except zipfile.BadZipFile:
+        print(f">>> Not a valid ZIP: {poir_path}")
+        return
+
+    print(f"Inspecting POIR: {poir_path}\n")
+    for oir_name in zf.namelist():
+        if not oir_name.lower().endswith('.oir'):
+            continue
+        raw = zf.read(oir_name)
+        uuids = _extract_chunks_from_oir(raw)
+        print(f"--- {oir_name} ({len(uuids)} image chunks) ---")
+        if not uuids:
+            print("   [No type-3 chunks found or wrong header]")
+        for idx, u in enumerate(uuids):
+            # Print a snippet of each UUID – if it’s very long, truncate after 60 chars
+            snippet = u if len(u) < 60 else (u[:57] + '…')
+            print(f"   #{idx+1:02d}: {snippet!r}")
+        print()
+    zf.close()
+
+
+
+------------------
+
+import zipfile
+import struct
+import numpy as np
+import os
+import math
+import sys
+from xml.etree import ElementTree as ET
+from PIL import Image
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 1: Helper to read little-endian uint32 from a byte buffer
+# ────────────────────────────────────────────────────────────────────────────────
+def _read_uint32_le(data: bytes, offset: int):
+    """Read a 32-bit little-endian unsigned int from data at offset."""
+    val = struct.unpack_from('<I', data, offset)[0]
+    return val, offset + 4  # :contentReference[oaicite:15]{index=15}
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 2: Extract “type 3” chunks (image buffers) and also collect any XML chunks
+# ────────────────────────────────────────────────────────────────────────────────
+def _extract_chunks_from_oir(data_bytes: bytes):
+    """
+    Given raw bytes of one .oir file, return:
+      xml_strings   = list of XML text blocks (from chunk_type 1 or 2),
+      image_chunks  = list of dicts { 'uuid': <string>, 'data': <bytes> } for chunk_type 3.
+    """
+    if not data_bytes.startswith(b'OLYMPUSRAWFORMAT'):
+        raise ValueError("Not a valid OIR file (missing OLYMPUSRAWFORMAT header).")
+    offset = 96
+    total_len = len(data_bytes)
+    xml_strings = []
+    image_chunks = []
+
+    while offset + 8 <= total_len:
+        try:
+            chunk_size, offset = _read_uint32_le(data_bytes, offset)
+            chunk_type, offset = _read_uint32_le(data_bytes, offset)
+        except struct.error:
+            break
+
+        if chunk_type in (1, 2):
+            # This is often XML metadata. Decode the next chunk_size bytes.
+            raw = data_bytes[offset : offset + chunk_size]
+            try:
+                txt = raw.decode('utf-8', errors='ignore')
+                if txt.strip().startswith('<?xml'):
+                    xml_strings.append(txt)
+            except Exception:
+                pass
+            offset += chunk_size
+
+        elif chunk_type == 3:
+            # Image chunk: skip 8 bytes of unknown header
+            offset += 8
+            uuid_size, offset = _read_uint32_le(data_bytes, offset)
+            uuid_bytes = data_bytes[offset : offset + uuid_size]
+            try:
+                uuid_str = uuid_bytes.decode('utf-8', errors='ignore')
+            except:
+                uuid_str = ""
+            offset += uuid_size
+
+            image_size, offset = _read_uint32_le(data_bytes, offset)
+            offset += 4  # skip 4 reserved bytes
+            raw_pixels = data_bytes[offset : offset + image_size]
+            offset += image_size
+
+            image_chunks.append({'uuid': uuid_str, 'data': raw_pixels})
+        else:
+            # Skip any other chunk_type
+            offset += chunk_size
+
+    return xml_strings, image_chunks  # :contentReference[oaicite:16]{index=16}
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 3: Parse collected XML(s) to extract:
+#    SizeX, SizeY  and  [ (Channel, UUID), ... ]
+# ────────────────────────────────────────────────────────────────────────────────
+def _parse_metadata_xml(xml_strings):
+    """
+    Given a list of XML text blocks, return:
+      (width, height, [ (channel_name, uuid_str), ... ]).
+    We now scan for any elements named 'imageDefinition' (ignoring namespaces),
+    and within each, find 'imageType' and 'uuid' children. Also look for SizeX/SizeY
+    attributes on any tag.
+    """
+    for xml_text in xml_strings:
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            continue
+
+        # 1) Find dimensions: look for any element with SizeX/SizeY attributes
+        width = height = None
+        for elem in root.iter():
+            sx = elem.attrib.get('SizeX')
+            sy = elem.attrib.get('SizeY')
+            print(sx,sy)
+            if sx and sy:
+                try:
+                    width = int(sx)
+                    height = int(sy)
+                    break
+                except ValueError:
+                    continue
+        if width is None or height is None:
+            continue  # try next xml block
+
+        # 2) Find all imageDefinition nodes, regardless of namespace
+        images = []
+        for imgdef in root.findall('.//imageDefinition'):
+            # text nodes might include whitespace—strip them
+            uuid_elem = imgdef.find('./uuid')
+            type_elem = imgdef.find('./imageType')
+            if uuid_elem is not None and type_elem is not None:
+                uuid_str = uuid_elem.text.strip() if uuid_elem.text else ""
+                chname = type_elem.text.strip().lower() if type_elem.text else ""
+                if uuid_str and chname:
+                    images.append((chname, uuid_str))
+        if images:
+            return width, height, images
+
+    raise ValueError("Could not parse metadata XML for dimensions and channels.")
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 4: Convert a raw byte buffer into a 2D uint8 array using (width × height).
+#          If length == width*height → uint8; if length == 2×width*height → uint16→uint8.
+# ────────────────────────────────────────────────────────────────────────────────
+def _convert_raw_to_array(raw_data: bytes, width: int, height: int):
+    exp8  = width * height
+    exp16 = width * height * 2
+    length = len(raw_data)
+
+    if length == exp8:
+        arr = np.frombuffer(raw_data, dtype=np.uint8).reshape((height, width))
+        return arr
+    elif length == exp16:
+        arr16 = np.frombuffer(raw_data, dtype=np.uint16).reshape((height, width))
+        arr8  = (arr16 // 256).astype(np.uint8)
+        return arr8
+    else:
+        raise ValueError(f"Raw data is {length} bytes, expected {exp8} or {exp16}.")
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 5: Pseudo‐color a single‐channel 2D uint8 array into an RGB PIL Image.
+# ────────────────────────────────────────────────────────────────────────────────
+def colorize_channel(channel_array, color):
+    """Apply pseudo‐color to a grayscale 2D array, producing an RGB PIL image."""
+    blank = np.zeros_like(channel_array, dtype=np.uint8)
+    if color == 'R':
+        arr = np.stack([channel_array, blank, blank], axis=-1)
+    elif color == 'G':
+        arr = np.stack([blank, channel_array, blank], axis=-1)
+    elif color == 'B':
+        arr = np.stack([blank, blank, channel_array], axis=-1)
+    else:
+        raise ValueError("Color must be 'R', 'G', or 'B'.")
+    return Image.fromarray(arr, mode='RGB')
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 6: Fallback (only used if XML parsing fails to produce all five channels)
+# ────────────────────────────────────────────────────────────────────────────────
+
+def _fallback_by_largest_chunks(image_chunks, width, height):
+    """
+    Fallback: pick the 5 largest image chunks and assign in fixed order:
+      [intensity, height, red, green, blue].
+    """
+    sorted_chunks = sorted(image_chunks, key=lambda c: len(c['data']), reverse=True)[:6]
+    if len(sorted_chunks) < 5:
+        raise RuntimeError("Not enough image chunks for fallback.")
+
+    arrays = {}
+    labels = ['intensity', 'invalid' ,'height', 'red', 'green', 'blue']
+    i = 0
+    for label, chunk in zip(labels, sorted_chunks):
+        arr = _convert_raw_to_array(chunk['data'], width, height)
+        arrays[label] = arr
+    return arrays
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Step 7: The unified function: Read_Poir → (I_img, H_img, R_img, G_img, B_img)
+# ────────────────────────────────────────────────────────────────────────────────
+def Read_Poir(poir_path: str):
+    """
+    Open a .poir archive (ZIP with two .oir files). For each .oir:
+      1. Attempt XML‐based parsing (preferred).
+      2. If XML fails, fallback to filename‐based ordering (LSM3D vs. COLOR3D).
+
+    Returns exactly five PIL Images in order: (Intensity, Height, Red, Green, Blue).
+    """
+    if not os.path.isfile(poir_path):
+        raise FileNotFoundError(f"No such file: {poir_path}")
+
+    try:
+        zf = zipfile.ZipFile(poir_path, 'r')
+    except zipfile.BadZipFile:
+        raise ValueError(f"File {poir_path} is not a valid ZIP archive.")
+
+    oir_names = [n for n in zf.namelist() if n.lower().endswith('.oir')]
+    if len(oir_names) < 2:
+        zf.close()
+        raise ValueError("Expected at least two .oir files inside the .poir ZIP.")
+
+    combined_xmls = []
+    all_image_chunks_per_file = {}
+
+    for oir_name in oir_names:
+        data_bytes = zf.read(oir_name)
+        try:
+            xmls, img_chunks = _extract_chunks_from_oir(data_bytes)
+        except ValueError:
+            # Not a valid OIR; skip it
+            continue
+
+        combined_xmls.extend(xmls)
+        all_image_chunks_per_file[oir_name] = img_chunks
+
+    zf.close()
+
+    # Check if any XML was collected
+    xml_available = bool(combined_xmls)
+
+    # ====== Attempt XML‐based parsing ======
+    if xml_available:
+        try:
+            width, height, channel_uuid_list = _parse_metadata_xml(combined_xmls)
+            # Build a lookup from uuid → raw bytes
+            uuid_to_data = {}
+            for chunks in all_image_chunks_per_file.values():
+                for c in chunks:
+                    uuid_to_data[c['uuid']] = c['data']
+
+            arrays = {}
+            for channel_name, uuid_str in channel_uuid_list:
+                raw = uuid_to_data.get(uuid_str)
+                if raw is None:
+                    raise RuntimeError(f"Missing raw chunk for channel '{channel_name}', UUID '{uuid_str}'.")
+                arr2d = _convert_raw_to_array(raw, width, height)
+                arrays[channel_name] = arr2d
+
+            # Ensure all five required channels exist
+            missing = [c for c in ['intensity', 'height', 'red', 'green', 'blue'] if c not in arrays]
+            if missing:
+                raise RuntimeError(f"XML method missing channels: {missing}.")
+
+            I_img = Image.fromarray(arrays['intensity'])
+            H_img = Image.fromarray(arrays['height'])
+            R_img = colorize_channel(arrays['red'],   'R')
+            G_img = colorize_channel(arrays['green'], 'G')
+            B_img = colorize_channel(arrays['blue'],  'B')
+            return I_img, H_img, R_img, G_img, B_img
+
+        except Exception as e:
+            # If ANY error in XML parsing / matching happens, fall back:
+            print(f"XML parsing failed ({e}), using fallback.")
+            pass
+
+    # ====== Fallback path: chunk‐ordering by filename ======
+    
+    sample_chunks = next(iter(all_image_chunks_per_file.values()), [])
+    if not sample_chunks:
+        raise RuntimeError("No image chunks found in any .oir to infer dimensions.")
+
+    ranked = sorted(sample_chunks, key=lambda c: len(c['data']), reverse=True)
+    raw0 = ranked[0]['data']
+    length0 = len(raw0)
+
+    side = 0
+    if length0 % 2 == 0:
+        pc16 = length0 // 2
+        s16 = int(math.isqrt(pc16))
+        if s16 * s16 == pc16:
+            side = s16
+    if side == 0:
+        s8 = int(math.isqrt(length0))
+        if s8 * s8 == length0:
+            side = s8
+
+    if side == 0:
+        raise RuntimeError("Cannot infer a square dimension from chunk size; fallback failed.")
+
+    width = height = side
+
+    arrays = {}
+    all_chunks = []
+    for chunks in all_image_chunks_per_file.values():
+        all_chunks.extend(chunks)
+
+    try:
+        arrays = _fallback_by_largest_chunks(all_chunks, width, height)
+    except Exception as e:
+        raise RuntimeError(f"Unified fallback failed: {e}")
+
+
+    missing = [c for c in ['intensity', 'height', 'red', 'green', 'blue'] if c not in arrays]
+    if missing:
+        raise RuntimeError(f"Fallback method missing channels: {missing}.")
+
+    I_img = Image.fromarray(arrays['intensity'])
+    H_img = Image.fromarray(arrays['height'])
+    R_img = colorize_channel(arrays['red'],   'R')
+    G_img = colorize_channel(arrays['green'], 'G')
+    B_img = colorize_channel(arrays['blue'],  'B')
+    return I_img, H_img, R_img, G_img, B_img
+
+
+
+# Suppose you have “sample.poir” in the working directory
+I_img, H_img, R_img, G_img, B_img = Read_Poir("example2.poir")
+
+# Show them (for debugging):
+I_img.show(title="Intensity")
+H_img.show(title="Height")
+R_img.show(title="Red (Pseudo‐colored)")
+G_img.show(title="Green (Pseudo‐colored)")
+B_img.show(title="Blue (Pseudo‐colored)")
+
+# Save them:
+I_img.save("Intensity.png")
+H_img.save("Height.png")
+R_img.save("Red_Channel.png")
+G_img.save("Green_Channel.png")
+B_img.save("Blue_Channel.png")
